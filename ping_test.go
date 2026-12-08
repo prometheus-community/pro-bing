@@ -17,12 +17,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"log"
 	"net"
 	"runtime"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -717,6 +720,103 @@ func (c testPacketConn) ReadFrom(_ []byte) (n int, ttl int, src net.Addr, err er
 
 func (c testPacketConn) WriteTo(b []byte, _ net.Addr) (int, error) {
 	return len(b), nil
+}
+
+type scriptedWriteConn struct {
+	testPacketConn
+	t              *testing.T
+	writeErrors    []error
+	broadcastErr   error
+	broadcastCalls int
+}
+
+func (c *scriptedWriteConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+	c.t.Helper()
+	if len(c.writeErrors) == 0 {
+		c.t.Fatal("unexpected extra ICMP write")
+	}
+	err := c.writeErrors[0]
+	c.writeErrors = c.writeErrors[1:]
+	if err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func (c *scriptedWriteConn) SetBroadcastFlag() error {
+	c.broadcastCalls++
+	return c.broadcastErr
+}
+
+func TestRunLoopSendErrors(t *testing.T) {
+	t.Parallel()
+
+	noBuffers := &net.OpError{Op: "write", Err: syscall.ENOBUFS}
+	denied := &net.OpError{Op: "write", Err: syscall.EACCES}
+	const retryLog = "INFO: retrying ICMP send to 127.0.0.1 with SO_BROADCAST enabled\n"
+	for _, tc := range []struct {
+		name          string
+		writes        []error
+		broadcastErr  error
+		wantBroadcast int
+		wantErr       error
+		wantSent      int
+		wantLog       string
+	}{
+		{name: "no buffers on first packet", writes: []error{noBuffers}, wantErr: syscall.ENOBUFS},
+		{name: "broadcast retry succeeds", writes: []error{denied, nil}, wantBroadcast: 1, wantSent: 1, wantLog: retryLog},
+		{name: "broadcast retry denied", writes: []error{denied, denied}, wantBroadcast: 1, wantErr: syscall.EACCES, wantLog: retryLog},
+		{
+			name:          "broadcast setup fails",
+			writes:        []error{denied},
+			broadcastErr:  syscall.EPERM,
+			wantBroadcast: 1,
+			wantErr:       syscall.EACCES,
+			wantLog:       "WARN: cannot enable SO_BROADCAST for 127.0.0.1: " + syscall.EPERM.Error() + "\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if tc.wantBroadcast > 0 && runtime.GOOS != "linux" {
+				t.Skip("broadcast fallback is Linux-specific")
+			}
+			synctest.Test(t, func(t *testing.T) {
+				pinger, err := NewPinger("127.0.0.1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				pinger.Interval = time.Second
+				pinger.Timeout = 10 * time.Second
+				var logs bytes.Buffer
+				pinger.SetLogger(StdLogger{Logger: log.New(&logs, "", 0)})
+				conn := &scriptedWriteConn{t: t, writeErrors: tc.writes, broadcastErr: tc.broadcastErr}
+				var sendErrors []error
+				pinger.OnSendError = func(_ *Packet, err error) { sendErrors = append(sendErrors, err) }
+				if tc.wantErr == nil {
+					pinger.OnSend = func(*Packet) { pinger.Stop() }
+				}
+
+				err = pinger.runLoop(conn, nil)
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("runLoop() error = %v, want %v", err, tc.wantErr)
+				}
+				if tc.broadcastErr != nil && !errors.Is(err, tc.broadcastErr) {
+					t.Errorf("runLoop() error = %v, want broadcast setup error %v", err, tc.broadcastErr)
+				}
+				if tc.wantErr != nil {
+					if len(sendErrors) != 1 || !errors.Is(sendErrors[0], tc.wantErr) {
+						t.Errorf("OnSendError received %v, want one %v", sendErrors, tc.wantErr)
+					}
+				} else if len(sendErrors) != 0 {
+					t.Errorf("unexpected OnSendError calls: %v", sendErrors)
+				}
+				AssertEquals(t, 0, len(conn.writeErrors))
+				AssertEquals(t, tc.wantBroadcast, conn.broadcastCalls)
+				AssertEquals(t, tc.wantSent, pinger.PacketsSent)
+				AssertEquals(t, tc.wantLog, logs.String())
+			})
+		})
+	}
 }
 
 type testPacketConnBadWrite struct {

@@ -938,34 +938,20 @@ func (p *Pinger) sendICMP(conn packetConn) error {
 		return err
 	}
 
-	for {
-		if _, err := conn.WriteTo(msgBytes, dst); err != nil {
-			// Try to set broadcast flag
-			if errors.Is(err, syscall.EACCES) && runtime.GOOS == "linux" {
-				if e := conn.SetBroadcastFlag(); e != nil {
-					p.logger.Warnf("had EACCES syscall error, check your local firewall")
-				}
-				p.logger.Infof("Pinging a broadcast address")
-				continue
-			}
-			if p.OnSendError != nil {
-				outPkt := &Packet{
-					Nbytes: len(msgBytes),
-					IPAddr: p.ipaddr,
-					Addr:   p.addr,
-					Seq:    p.sequence,
-					ID:     p.id,
-				}
-				p.OnSendError(outPkt, err)
-			}
-			if neterr, ok := err.(*net.OpError); ok {
-				if neterr.Err == syscall.ENOBUFS {
-					continue
-				}
-			}
-			return err
+	_, err = conn.WriteTo(msgBytes, dst)
+	if runtime.GOOS == "linux" && p.ipv4 && errors.Is(err, syscall.EACCES) {
+		// Linux requires SO_BROADCAST for IPv4 broadcasts. EACCES can also be
+		// permanent, so retry only once after enabling the option.
+		if broadcastErr := conn.SetBroadcastFlag(); broadcastErr != nil {
+			p.logger.Warnf("cannot enable SO_BROADCAST for %s: %v", p.ipaddr, broadcastErr)
+			err = fmt.Errorf("%w (enable SO_BROADCAST: %w)", err, broadcastErr)
+		} else {
+			p.logger.Infof("retrying ICMP send to %s with SO_BROADCAST enabled", p.ipaddr)
+			_, err = conn.WriteTo(msgBytes, dst)
 		}
-		if p.OnSend != nil {
+	}
+	if err != nil {
+		if p.OnSendError != nil {
 			outPkt := &Packet{
 				Nbytes: len(msgBytes),
 				IPAddr: p.ipaddr,
@@ -973,21 +959,31 @@ func (p *Pinger) sendICMP(conn packetConn) error {
 				Seq:    p.sequence,
 				ID:     p.id,
 			}
-			p.OnSend(outPkt)
+			p.OnSendError(outPkt, err)
 		}
-		// mark this sequence as in-flight
-		p.awaitingSequences[currentUUID][p.sequence] = struct{}{}
-		p.statsMu.Lock()
-		p.PacketsSent++
-		p.statsMu.Unlock()
-		p.sequence++
-		if p.sequence > 65535 {
-			newUUID := uuid.New()
-			p.trackerUUIDs = append(p.trackerUUIDs, newUUID)
-			p.awaitingSequences[newUUID] = make(map[int]struct{})
-			p.sequence = 0
+		return err
+	}
+	if p.OnSend != nil {
+		outPkt := &Packet{
+			Nbytes: len(msgBytes),
+			IPAddr: p.ipaddr,
+			Addr:   p.addr,
+			Seq:    p.sequence,
+			ID:     p.id,
 		}
-		break
+		p.OnSend(outPkt)
+	}
+	// mark this sequence as in-flight
+	p.awaitingSequences[currentUUID][p.sequence] = struct{}{}
+	p.statsMu.Lock()
+	p.PacketsSent++
+	p.statsMu.Unlock()
+	p.sequence++
+	if p.sequence > 65535 {
+		newUUID := uuid.New()
+		p.trackerUUIDs = append(p.trackerUUIDs, newUUID)
+		p.awaitingSequences[newUUID] = make(map[int]struct{})
+		p.sequence = 0
 	}
 
 	return nil
