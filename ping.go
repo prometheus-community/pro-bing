@@ -73,6 +73,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	"runtime"
 	"slices"
 	"sync"
@@ -413,6 +414,12 @@ func (p *Pinger) Resolve() error {
 			if ip.To4() != nil {
 				ipaddr = &net.IPAddr{IP: ip}
 			}
+		}
+		// LookupIP drops the zone of a literal IPv6 address such as
+		// "fe80::1%eth0", which is needed to reach link-local addresses.
+		// Keep it, like net.ResolveIPAddr does.
+		if literal, err := netip.ParseAddr(p.addr); err == nil {
+			ipaddr.Zone = literal.Zone()
 		}
 	} else {
 		ipaddr, err = net.ResolveIPAddr(p.network, p.addr)

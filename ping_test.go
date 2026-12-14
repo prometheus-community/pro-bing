@@ -901,6 +901,21 @@ func TestSetResolveTimeout(t *testing.T) {
 	AssertNoError(t, err)
 }
 
+func TestResolveKeepsIPv6Zone(t *testing.T) {
+	for _, resolveTimeout := range []time.Duration{0, 2 * time.Second} {
+		p := New("fe80::1%lo")
+		p.ResolveTimeout = resolveTimeout
+		err := p.Resolve()
+		AssertNoError(t, err)
+		if p.IPAddr().Zone != "lo" {
+			t.Errorf("ResolveTimeout %v: expected zone %q, got %q", resolveTimeout, "lo", p.IPAddr().Zone)
+		}
+		if p.IPAddr().String() != "fe80::1%lo" {
+			t.Errorf("ResolveTimeout %v: expected address %q, got %q", resolveTimeout, "fe80::1%lo", p.IPAddr().String())
+		}
+	}
+}
+
 func TestRunStatisticsConcurrent(t *testing.T) {
 	p := New("localhost")
 	p.Count = 1
