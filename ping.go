@@ -617,6 +617,24 @@ func (p *Pinger) run(ctx context.Context, conn packetConn) error {
 		return nil
 	})
 
+	// When the pinger stops, expire the read deadline so a recvICMP blocked
+	// in ReadFrom returns immediately. This replaces polling ReadFrom with a
+	// short read deadline, which woke every pinger ~20 times a second even
+	// when no packets were arriving.
+	//
+	// An expired deadline is used rather than closing the connection so that
+	// a sendICMP racing with Stop does not write to a closed socket and get
+	// reported via OnSendError. The connection is still closed by the caller
+	// once every goroutine has returned.
+	g.Go(func() error {
+		<-p.done
+		if err := conn.SetReadDeadline(time.Now()); err != nil {
+			// Fall back to closing, which also unblocks ReadFrom.
+			_ = conn.Close()
+		}
+		return nil
+	})
+
 	g.Go(func() error {
 		defer p.Stop()
 		return p.recvICMP(conn, recv)
@@ -733,32 +751,10 @@ func (p *Pinger) Statistics() *Statistics {
 	return &s
 }
 
-type expBackoff struct {
-	baseDelay time.Duration
-	maxExp    int64
-	c         int64
-}
-
-func (b *expBackoff) Get() time.Duration {
-	if b.c < b.maxExp {
-		b.c++
-	}
-
-	return b.baseDelay * time.Duration(rand.Int63n(1<<b.c))
-}
-
-func newExpBackoff(baseDelay time.Duration, maxExp int64) expBackoff {
-	return expBackoff{baseDelay: baseDelay, maxExp: maxExp}
-}
-
 func (p *Pinger) recvICMP(
 	conn packetConn,
 	recv chan<- *packet,
 ) error {
-	// Start by waiting for 50 µs and increase to a possible maximum of ~ 100 ms.
-	expBackoff := newExpBackoff(50*time.Microsecond, 11)
-	delay := expBackoff.Get()
-
 	// Workaround for https://github.com/golang/go/issues/47369
 	offset := 0
 	if p.ipv4 && !p.Privileged() && runtime.GOOS == "darwin" {
@@ -766,34 +762,27 @@ func (p *Pinger) recvICMP(
 	}
 
 	for {
-		select {
-		case <-p.done:
-			return nil
-		default:
-			bytes := make([]byte, p.getMessageLength()+offset)
-			if err := conn.SetReadDeadline(time.Now().Add(delay)); err != nil {
-				return err
-			}
-			n, ttl, addr, err := conn.ReadFrom(bytes)
-			if err != nil {
-				if p.OnRecvError != nil {
-					p.OnRecvError(err)
-				}
-				if neterr, ok := err.(*net.OpError); ok {
-					if neterr.Timeout() {
-						// Read timeout
-						delay = expBackoff.Get()
-						continue
-					}
-				}
-				return err
-			}
-
+		bytes := make([]byte, p.getMessageLength()+offset)
+		n, ttl, addr, err := conn.ReadFrom(bytes)
+		if err != nil {
+			// run() expires the read deadline when the pinger stops, which
+			// unblocks ReadFrom with a timeout error. That is a clean
+			// shutdown, not a receive error.
 			select {
 			case <-p.done:
 				return nil
-			case recv <- &packet{bytes: bytes, nbytes: n, ttl: ttl, addr: addr}:
+			default:
 			}
+			if p.OnRecvError != nil {
+				p.OnRecvError(err)
+			}
+			return err
+		}
+
+		select {
+		case <-p.done:
+			return nil
+		case recv <- &packet{bytes: bytes, nbytes: n, ttl: ttl, addr: addr}:
 		}
 	}
 }
